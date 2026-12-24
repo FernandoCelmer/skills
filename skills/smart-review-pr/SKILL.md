@@ -1,7 +1,8 @@
 ---
-allowed-tools: Bash(gh pr view:*), Bash(gh pr diff:*), Bash(gh pr list:*), Bash(gh pr edit:*), Bash(gh api:*), Bash(gh repo view:*), Bash(git log:*), Bash(git diff:*), Bash(git blame:*), Bash(git ls-files:*), Bash(jq:*), Bash(python3:*)
+name: smart-review-pr
+allowed-tools: Bash(gh pr view:*), Bash(gh pr diff:*), Bash(gh pr list:*), Bash(gh pr edit:*), Bash(gh api:*), Bash(gh repo view:*), Bash(git log:*), Bash(git diff:*), Bash(git blame:*), Bash(git ls-files:*), Bash(jq:*), Bash(python3:*), Bash(mktemp:*), Bash(gh issue create:*), Bash(gh pr checks:*)
 description: Use this skill when the user asks to "validar PR", "validate PR", "review PR", "revisar PR", "checar PR", "check PR", mentions a PR number to review/validate, or asks to review a pull request before merging. Performs a comprehensive PR review covering code quality, security, architecture, design patterns, CLAUDE.md compliance and historical context — posts inline comments directly on the PR.
-version: 2.1.0
+version: 2.2.0
 ---
 
 # Review PR
@@ -14,14 +15,15 @@ Make a todo list and track progress through all steps.
 
 ## Step 0 — Action Platform integration (optional)
 
-If the `action-platform` MCP is active (local `action-platform mcp` or remote `--remote`), extend the review with its tools:
+If an Action Platform MCP is connected (`mcp__stackin-platform__*`, `mcp__action-platform__*` or `mcp__plugin_action-platform_*`), extend the review with its tools. Use the server that owns the repo; never fall back to another organization's server.
 
-- `gitflow_audit` — branch naming, base, commit messages. Block merge on failure; link `gitflow_rules`.
-- `propose_pull_request` — dry-run title/body/base; compare against the actual PR for drift.
-- `readiness` (hosted apps) — configuration, manifests, credentials, permissions. Report scopes that fail.
-- `job_status` / `job_logs` — follow any still-running release/deploy job referenced by the PR.
+- `branches_audit` — branch naming, base, commit messages. Block merge on failure; link `branches_rules`.
+- `pull_requests_propose` — dry-run title/body/base; compare against the actual PR for drift.
+- `pull_requests_status` and `pipelines_checks` — CI, reviews and git-flow state of the PR.
+- `releases_readiness` — for a release PR, configuration, manifests, credentials and scopes. Report what fails.
+- `deployments_status` / `pipelines_logs` — follow a release or deploy job the PR references.
 
-Detection: tools exposed under `mcp__action-platform__*` / `mcp__plugin_action-platform_*`. Absent → skip this step and use the `gh` flow below. Never bypass platform rules by posting approval locally when the MCP refuses.
+Absent → skip this step and use the `gh` flow below. Never post an approval or merge locally when the platform refuses; for a repo registered on the platform, merging goes through `pull_requests_merge`, never `gh pr merge`.
 
 ---
 
@@ -76,7 +78,7 @@ Scan the diff for:
 *Security (OWASP Top 10 + extras)*
 - Injection: SQL, command, LDAP, XPath, template injection
 - Broken authentication: weak tokens, missing expiration, insecure sessions
-- Sensitive data exposure: secrets in code, logs, responses or errors
+- Sensitive data exposure: secrets, tokens, certificates, passwords or personal data in code, logs, telemetry, responses, errors or test fixtures
 - Broken access control: missing auth checks, IDOR, privilege escalation
 - Security misconfiguration: permissive CORS, debug mode on, default credentials
 - XSS: unescaped output, unsafe innerHTML, missing CSP
@@ -101,8 +103,13 @@ Scan the diff for:
 - Unclear or misleading naming
 - Functions too long or with too many parameters
 - Deeply nested code
-- Missing comments on non-obvious logic
+- Comments that narrate what the code does, explain a choice, cite a source or date a decision, when the repo's CLAUDE.md forbids them (flag the comment; the rationale belongs in the commit or PR body)
+- Missing blank lines between logical blocks, when the repo's CLAUDE.md requires airy code
 - Algorithmic complexity issues (e.g. O(n²) where O(n) is straightforward)
+
+*Claims and promises*
+- A UI option, toggle, doc sentence, plan feature or API description with no code path that honours it
+- A feature announced as available that the diff only stubs
 
 *Performance*
 - N+1 queries, missing pagination
@@ -139,28 +146,30 @@ For every issue found in step 3, launch a parallel Haiku agent that scores it 0�
 
 ---
 
-## Step 5 — Show report and ask for confirmation
+## Step 5 — Show report and confirm
 
-Before posting anything to GitHub, output the final report (same format as step 7) and ask:
+Output the final report (same format as step 9) before posting anything to GitHub.
 
-> "Would you like me to post these comments to the PR?"
-
-Wait for explicit confirmation. If the user asks to remove or adjust specific issues, update accordingly and ask again. Only proceed after confirmation.
+- Default: ask "Would you like me to post these comments to the PR?" and wait for explicit confirmation. If the user asks to remove or adjust issues, update the report and ask again.
+- Skip the question and post when the user, or a rule in the repo or user CLAUDE.md, says reviews run without asking.
+- PR already merged or closed: do not post inline comments on it. Open one issue per confirmed finding in the repo that owns the code, linking the PR and the lines at the full commit SHA, then report the issue links.
 
 ---
 
 ## Step 6 — Post inline review comments
 
-Build a JSON payload and post all comments in a single review:
+Build a JSON payload in a fresh `mktemp -d` directory (export its path as `REVIEW_FILE`) and post all comments in a single review:
 
 ```bash
-gh api repos/<owner>/<repo>/pulls/<number>/reviews --method POST --input /tmp/review_<number>.json
+gh api repos/<owner>/<repo>/pulls/<number>/reviews --method POST --input "$REVIEW_FILE"
 ```
 
 Build the JSON in Python to avoid shell escaping issues:
 
 ```python
-import json, subprocess
+import json, os, tempfile
+
+review_file = os.path.join(tempfile.mkdtemp(), "review.json")
 
 comments = [
   {
@@ -177,7 +186,7 @@ review = {
   "comments": comments
 }
 
-with open("/tmp/review_<number>.json", "w") as f:
+with open(review_file, "w") as f:
     json.dump(review, f)
 ```
 
@@ -290,7 +299,8 @@ Use a Haiku agent to:
 - Use `gh` CLI for all GitHub interactions. Do not use WebFetch for GitHub URLs.
 - Link to code using the **full commit SHA** (not `HEAD`): `https://github.com/owner/repo/blob/<sha>/file.ext#L10-L15`
 - `position` in diff comments = line count from the start of the `@@` hunk (including the `@@` line as position 1), not the file line number
-- Do not run builds or tests — assume CI handles that
+- Do not run builds or tests — read the CI result with `gh pr checks` or the platform's `pipelines_checks` and report a failing check as a finding
+- Never print a secret, token or certificate in a comment, report or issue; describe where it is, never what it is
 - **Didactic tone**: explain *why* something is wrong at a conceptual level. A developer reading the comment should understand the underlying principle and apply it elsewhere
 - **Nonviolent Communication**: prefix every comment with `[Blocking]`, `[Suggestion]`, `[Question]`, or `[Comment]`. Write with empathy — goal is growth, not criticism
 - **Technical references**: when an issue relates to a known standard or documented behavior, add a `**References:**` section with real links only — never fabricate URLs

@@ -9,7 +9,7 @@
     },
     {
       "name": "smart-review-pr",
-      "version": "2.1.0",
+      "version": "2.2.0",
       "description": "Comprehensive PR review covering code quality, security, architecture and design patterns. Delegates to the action-platform MCP when available.",
       "category": "development",
       "url": "https://raw.githubusercontent.com/FernandoCelmer/skills/master/skills/smart-review-pr/SKILL.md"
